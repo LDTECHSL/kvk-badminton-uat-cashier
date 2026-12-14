@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Calendar,
   CalendarClock,
+  ClipboardList,
   CheckSquare,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -82,19 +83,26 @@ export default function Sidebar({ isOpen, isMobile, onClose }: SidebarProps) {
       submenu: null,
     },
     {
+      id: 'booking-details',
+      label: 'Booking Details',
+      icon: ClipboardList,
+      path: '/booking-details',
+      submenu: null,
+    },
+    {
       id: 'today',
       label: "Today's Schedule",
       icon: CalendarClock,
       path: '/today',
       submenu: null,
     },
-    // {
-    //   id: 'special-bookings',
-    //   label: 'Special Bookings',
-    //   icon: Calendar,
-    //   path: '/special-bookings',
-    //   submenu: null,
-    // },
+    {
+      id: 'special-bookings',
+      label: 'Special Bookings',
+      icon: Calendar,
+      path: '/special-bookings',
+      submenu: null,
+    },
     {
       id: 'dayend',
       label: 'Day end',

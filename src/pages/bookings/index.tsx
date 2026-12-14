@@ -1,12 +1,17 @@
-import { useEffect, useState } from "react";
-import { Calendar, ChevronRight, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Calendar, CalendarDays, ChevronRight, FileCheck, X } from "lucide-react";
 import { getNextWorkingDays } from "@/services/holidays-api";
 import { getSlotsAvailability } from "@/services/slots-api";
 import { getCourts } from "@/services/courts-api";
-import { bookingSlots, confirmBooking } from "@/services/booking-api";
+import { bookingSlots, confirmBooking, createWalkIn, releaseBookingHolds } from "@/services/booking-api";
+import { bookingError, holdRegularCashierSlip, type CashierPricing } from "@/services/special-bookings-api";
+import { sriLankaToday } from "./special-bookings/booking-utils";
 import { createPortal } from "react-dom";
 import { Alert } from "@/components/ui/alert";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import BookingsCalendar from "./bookings-calendar";
+import BookingReceiptViewer from "@/components/booking-receipt-viewer";
+import { createBookingReceipt } from "@/services/booking-receipt";
 
 interface Slot {
   id: string;
@@ -24,8 +29,23 @@ interface SlotAvailability {
   isBooked: boolean;
 }
 
+function slotTiming(date: string, slot: { startTime: string; endTime: string }, now: number) {
+  const start = Date.parse(`${date}T${slot.startTime}+05:30`);
+  const end = Date.parse(`${date}T${slot.endTime}+05:30`);
+  const endsAt = end <= start ? end + 86_400_000 : end;
+  if (now >= endsAt) return { ended: true, label: "Slot ended" };
+  if (now <= start) return { ended: false, label: "" };
+  const minutes = Math.floor((now - start) / 60_000);
+  return { ended: false, label: `Already elapsed: ${minutes > 0 ? `${minutes} min` : "less than 1 min"}` };
+}
+
 export default function Bookings() {
   const [selectedDate, setSelectedDate] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [days, setDays] = useState<
     {
       label: string;
@@ -35,12 +55,17 @@ export default function Bookings() {
   >([]);
   const [courts, setCourts] = useState<any[]>([]);
   const [isBookingModalOpen, setIsBookingModalOpen] = useState(false);
+  const [isCalendarOpen, setIsCalendarOpen] = useState(false);
 
   const [customerName, setCustomerName] = useState("");
   const [phoneNumber, setPhoneNumber] = useState("");
   const [paymentTypes, setPaymentTypes] = useState(1);
-  const [holdSlots, setHoldSlots] = useState<any[]>([]);
+  const [isWalkIn, setIsWalkIn] = useState(false);
+  const [confirmationError, setConfirmationError] = useState("");
+  const [holdSlots, setHoldSlots] = useState<{ holdId: string }[]>([]);
+  const [holdPricing, setHoldPricing] = useState<CashierPricing | null>(null);
   const [loading, setLoading] = useState(false);
+  const [receipt, setReceipt] = useState<{ pdf: Blob; filename: string } | null>(null);
   const [pageAlert, setPageAlert] = useState<{
     visible: boolean;
     variant?: "success" | "error" | "warning" | "info";
@@ -52,6 +77,14 @@ export default function Bookings() {
   >({});
   
   const navigate = useNavigate();
+  const todayDate = sriLankaToday();
+  const bookingDate = days[selectedDate]?.date.slice(0, 10) ?? "";
+  const bookingDateLabel = bookingDate
+    ? new Intl.DateTimeFormat("en-GB", {
+      weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "UTC",
+    }).format(new Date(`${bookingDate}T00:00:00Z`))
+    : "";
+  const isToday = bookingDate === todayDate;
 
   const dayendData = localStorage.getItem("dayEndData") ? JSON.parse(localStorage.getItem("dayEndData") as string) : null;
 
@@ -78,8 +111,8 @@ export default function Bookings() {
 
 
   const handleGetNextWorkingDays = async () => {
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
+    const yesterday = new Date(`${todayDate}T00:00:00Z`);
+    yesterday.setUTCDate(yesterday.getUTCDate() - 1);
 
     const startDate = yesterday.toISOString().split("T")[0];
 
@@ -87,12 +120,12 @@ export default function Bookings() {
       const workingDays = await getNextWorkingDays(startDate, 7);
 
       const mappedDays = workingDays.map(
-        (dateString: string, index: number) => {
+        (dateString: string) => {
           const date = new Date(dateString);
 
           return {
             label:
-              index === 0
+              dateString.slice(0, 10) === todayDate
                 ? "Today"
                 : date.toLocaleDateString("en-US", {
                   weekday: "short",
@@ -109,7 +142,9 @@ export default function Bookings() {
     }
   };
 
+  const latestAvailabilityRequest = useRef(0);
   const handleGetSlotsAvailability = async (date: string) => {
+    const request = ++latestAvailabilityRequest.current;
     try {
       const responses = await Promise.all(
         courts.map(async (court) => {
@@ -128,9 +163,11 @@ export default function Bookings() {
         mapped[item.courtId] = item.slots;
       });
 
-      setCourtSlots(mapped);
+      if (request === latestAvailabilityRequest.current) setCourtSlots(mapped);
+      return true;
     } catch (error) {
       console.error(error);
+      return false;
     }
   };
 
@@ -145,7 +182,32 @@ export default function Bookings() {
     handleGetSlotsAvailability(days[selectedDate].date);
   }, [days, selectedDate, courts]);
 
+  const handleCancelBooking = async () => {
+    if (loading) return;
+    setLoading(true);
+    setConfirmationError("");
+    try {
+      await releaseBookingHolds(holdSlots.map(slot => slot.holdId));
+      setHoldSlots([]);
+      setHoldPricing(null);
+      setSelectedSlots({});
+      const refreshed = await handleGetSlotsAvailability(days[selectedDate].date);
+      setIsBookingModalOpen(false);
+      if (!refreshed) {
+        setPageAlert({ visible: true, variant: "error", title: "Slots released", description: "Could not refresh slot availability. Reload the page to try again." });
+      }
+    } catch (error) {
+      setConfirmationError(bookingError(error));
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleBookingMultipleSlots = async () => {
+    if (selectedSlotDetails.some((slot) => slotTiming(bookingDate, slot, Date.now()).ended)) {
+      setPageAlert({ visible: true, variant: "error", title: "Slot ended", description: "Select an available slot again." });
+      return;
+    }
     const hasInactiveCourt = Object.entries(selectedSlots).some(
       ([courtId, slotIds]) => slotIds.length > 0 &&
         !courts.some((court) => court.id === courtId && Number(court.status) === 1)
@@ -172,15 +234,14 @@ export default function Bookings() {
           }))
       );
 
-      const payload = {
-        bookings,
-        totalAmount,
-        paymentTypes,
-      };
-
-      const res = await bookingSlots(payload);
-
-      setHoldSlots(res?.additionalData?.response || []);
+      const res = await bookingSlots({ bookings });
+      const { response: holds, pricing } = res.additionalData;
+      if (holds.length !== bookings.length) throw new Error("Could not hold all selected slots.");
+      setConfirmationError("");
+      setIsWalkIn(false);
+      setHoldSlots(holds);
+      setHoldPricing(pricing);
+      setIsBookingModalOpen(true);
       handleGetSlotsAvailability(days[selectedDate].date);
     } catch (error) {
       setPageAlert({
@@ -248,70 +309,89 @@ export default function Bookings() {
   );
 
   const handleConfirmBooking = async () => {
-    if (!customerName || !phoneNumber) {
-      setPageAlert({
-        visible: true,
-        variant: "error",
-        title: "Missing Information",
-        description: "Please provide both customer name and phone number.",
-      });
+    if (selectedSlotDetails.some((slot) => slotTiming(bookingDate, slot, Date.now()).ended)) {
+      setConfirmationError("A selected slot has ended. Select an available slot again.");
+      return;
+    }
+    if (!customerName.trim() || !phoneNumber) {
+      setConfirmationError("Please provide both customer name and phone number.");
       return;
     }
 
-    if (holdSlots.length === 0) {
-      setPageAlert({
-        visible: true,
-        variant: "error",
-        title: "No Slots Held",
-        description: "Please hold slots before confirming the booking.",
-      });
+    if (holdSlots.length === 0 || !holdPricing) {
+      setConfirmationError("Please hold slots before confirming the booking.");
       return;
     }
 
     if (!/^07\d{8}$/.test(phoneNumber)) {
-      setPageAlert({
-        visible: true,
-        variant: "error",
-        title: "Invalid Phone Number",
-        description: "Please enter a valid phone number starting with 07 and containing 10 digits.",
-      });
+      setConfirmationError("Enter a 10-digit mobile number starting with 07.");
       return;
     }
 
+    setConfirmationError("");
     setLoading(true);
 
     try {
-      await confirmBooking({
-        holdIds: holdSlots.map((slot) => slot.holdId),
-        customerDetails: {
-          customerName,
-          phoneNumber,
-          paymentType: paymentTypes,
-        },
-      });
+      const holdIds = holdSlots.map((slot) => slot.holdId);
+      let receiptFailed = false;
+      if (isWalkIn) {
+        await createWalkIn({ holdIds, customerName: customerName.trim(), phoneNumber });
+      } else if (paymentTypes === 3) {
+        await holdRegularCashierSlip({ holdIds, customerName: customerName.trim(), phoneNumber, expectedAmount: holdPricing.finalAmount });
+        navigate("/bookings/payment-slip-holds", { state: { holdCreated: true } });
+        return;
+      } else {
+        const confirmedSlots = await confirmBooking({
+          holdIds,
+          customerDetails: { customerName, phoneNumber, paymentType: paymentTypes },
+        });
+        try {
+          if (confirmedSlots.length !== holdIds.length || !confirmedSlots.every(slot =>
+            slot.bookingNumber && Number.isFinite(slot.bookingAmount) && slot.paymentType === paymentTypes
+          )) {
+            throw new Error("Missing confirmed receipt details.");
+          }
+          const receiptSlots = confirmedSlots.map(slot => {
+            const court = courts.find(court => court.id === slot.courtId);
+            const bookedSlot = courtSlots[slot.courtId]?.find(item => item.id === slot.courtSlotId);
+            if (!court || !bookedSlot) throw new Error("Missing confirmed court time.");
+            return {
+              ...slot,
+              courtName: court.name,
+              slotDate: slot.bookingDate,
+              slotStartTime: bookedSlot.startTime,
+              slotEndTime: bookedSlot.endTime,
+            };
+          });
+          const { doc, filename } = createBookingReceipt(customerName.trim(), paymentTypes === 1 ? "Cash" : "Card", receiptSlots);
+          setReceipt({ pdf: doc.output("blob"), filename });
+        } catch {
+          receiptFailed = true;
+        }
+      }
 
       setPageAlert({
         visible: true,
-        variant: "success",
-        title: "Booking Confirmed",
-        description: "Your booking has been successfully confirmed.",
+        variant: receiptFailed ? "warning" : "success",
+        title: isWalkIn ? "Walk-in booked" : "Booking Confirmed",
+        description: isWalkIn
+          ? "Payment is pending. Collect it from Today's Schedule."
+          : receiptFailed ? "Your booking is confirmed. The receipt could not be opened."
+            : "Your booking has been successfully confirmed.",
       });
 
       setSelectedSlots({});
       setHoldSlots([]);
+      setHoldPricing(null);
       setCustomerName("");
       setPhoneNumber("");
       setPaymentTypes(1);
+      setIsWalkIn(false);
       setIsBookingModalOpen(false);
 
       handleGetSlotsAvailability(days[selectedDate].date);
     } catch (error) {
-      setPageAlert({
-        visible: true,
-        variant: "error",
-        title: "Confirmation Error",
-        description: "An error occurred while confirming the booking. Please try again.",
-      });
+      setConfirmationError(bookingError(error));
     } finally {
       setLoading(false);
     }
@@ -343,7 +423,7 @@ export default function Bookings() {
         slots,
       };
     })
-    .filter(Boolean);
+    .filter((court) => court !== null);
 
   const renderCourt = (court: any) => {
     const isCourtActive = Number(court.status) === 1;
@@ -354,14 +434,7 @@ export default function Bookings() {
         status = "booked";
       }
 
-      if (selectedDate === 0) {
-        const now = new Date();
-        const hour = Number(slot.startTime.split(":")[0]);
-
-        if (hour < now.getHours()) {
-          status = "past";
-        }
-      }
+      if (status === "available" && slotTiming(bookingDate, slot, now).ended) status = "past";
 
       return {
         id: slot.id,
@@ -400,7 +473,7 @@ export default function Bookings() {
             return (
               <button
                 key={slot.id}
-                disabled={!isCourtActive || slot.status !== "available"}
+                disabled={!isCourtActive || (slot.status !== "available" && !selected)}
                 onClick={() =>
                   toggleSlot(court.id, formattedSlots, slot.id)
                 }
@@ -476,11 +549,9 @@ export default function Bookings() {
                 </div>
 
                 <button
-                  onClick={() => {
-                    setIsBookingModalOpen(false)
-                    setSelectedSlots({})
-                    handleGetSlotsAvailability(days[selectedDate].date)
-                  }}
+                  disabled={loading}
+                  onClick={handleCancelBooking}
+                  aria-label="Close booking"
                   className="p-2 rounded-full cursor-pointer hover:bg-gray-100"
                 >
                   <X size={18} />
@@ -530,13 +601,24 @@ export default function Bookings() {
 
                 </div>
 
-                <div className="mt-6 mb-6 border-t pt-6">
+                {isToday && (
+                  <label className="my-5 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4">
+                    <input type="checkbox" checked={isWalkIn} disabled={loading} className="mt-1"
+                      onChange={(event) => setIsWalkIn(event.target.checked)} />
+                    <span className="text-sm">
+                      <span className="block font-semibold text-amber-950">Walk-in · Pay after playing</span>
+                      <span className="text-slate-700">Reserve these slots now and collect payment from Today's Schedule.</span>
+                    </span>
+                  </label>
+                )}
+
+                {!isWalkIn && <div className="mt-6 mb-6 border-t pt-6">
 
                   <h3 className="font-semibold mb-3">
                     Payment Method
                   </h3>
 
-                  <div className="flex gap-4">
+                  <div className="flex flex-wrap gap-4">
 
                     <label className="flex items-center gap-3 cursor-pointer">
 
@@ -562,15 +644,25 @@ export default function Bookings() {
 
                     </label>
 
-                  </div>
+                    <label className="flex items-center gap-3 cursor-pointer">
+                      <input type="radio" checked={paymentTypes === 3} disabled={loading}
+                        onChange={() => setPaymentTypes(3)} />
+                      Slip upload
+                    </label>
 
-                </div>
+                  </div>
+                  {paymentTypes === 3 && <p className="mt-3 text-sm text-gray-600">
+                    Hold the slots for up to 12 hours or until the first slot ends. Upload and approve the slip from Payment Slip Holds.
+                  </p>}
+
+                </div>}
 
                 <div>
 
                   <h3 className="font-semibold mb-3">
                     Booking Summary
                   </h3>
+                  <p className="mb-3 text-sm text-gray-600">Booking date · {bookingDateLabel}</p>
 
                   <div className="rounded-xl border">
 
@@ -594,6 +686,9 @@ export default function Bookings() {
 
                               <span>
                                 {slot.startTime} - {slot.endTime}
+                                {slotTiming(bookingDate, slot, now).label && <span className="block font-semibold text-amber-800">
+                                  {slotTiming(bookingDate, slot, now).label}
+                                </span>}
                               </span>
 
                               <span>
@@ -618,13 +713,20 @@ export default function Bookings() {
 
                       </div>
 
+                      {holdPricing && holdPricing.promotionDiscount > 0 && (
+                        <div className="flex justify-between">
+                          <span>Promotion ({holdPricing.promotionPercentage}%)</span>
+                          <span className="whitespace-nowrap tabular-nums">-Rs. {holdPricing.promotionDiscount.toLocaleString()}</span>
+                        </div>
+                      )}
+
                       <div className="flex justify-between">
 
                         <span>Total Amount</span>
 
                         <span className="font-bold text-lg text-amber-600">
 
-                          Rs. {totalAmount.toLocaleString()}
+                          Rs. {holdPricing?.finalAmount.toLocaleString()}
 
                         </span>
 
@@ -636,13 +738,11 @@ export default function Bookings() {
 
                 </div>
 
+                {confirmationError && <p role="alert" className="mt-4 text-sm text-red-700">{confirmationError}</p>}
                 <div className="flex justify-end gap-3 bg-white p-5">
                   <button
-                    onClick={() => {
-                      setIsBookingModalOpen(false)
-                      setSelectedSlots({})
-                      handleGetSlotsAvailability(days[selectedDate].date)
-                    }}
+                    disabled={loading}
+                    onClick={handleCancelBooking}
                     className="rounded-lg border px-5 py-2 cursor-pointer text-gray-700 font-medium hover:bg-gray-100"
                   >
                     Cancel
@@ -653,7 +753,7 @@ export default function Bookings() {
                     disabled={loading || !customerName || !phoneNumber}
                     className="rounded-lg bg-amber-600 px-6 cursor-pointer py-2 text-white font-medium disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    Confirm Booking
+                    {loading ? "Saving…" : isWalkIn ? "Reserve walk-in" : paymentTypes === 3 ? "Hold slots for slip" : "Confirm Booking"}
                   </button>
                 </div>
 
@@ -666,13 +766,30 @@ export default function Bookings() {
         )
       }
 
-      <div className="mb-6">
-        <h1 className="text-2xl font-semibold text-gray-900">Court Booking</h1>
-
-        <p className="text-sm text-gray-500 mt-1">
-          Select consecutive slots from one or multiple courts.
-        </p>
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold text-gray-900">Court Booking</h1>
+          <p className="mt-1 text-sm text-gray-500">
+            Select consecutive slots from one or multiple courts.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+        <Link to="/bookings/payment-slip-holds"
+          className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+          <FileCheck size={16} aria-hidden="true" /> Payment Slip Holds
+        </Link>
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => setIsCalendarOpen(true)}
+          className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600"
+        >
+          <CalendarDays size={18} className="text-amber-300" />
+          Bookings Calendar
+        </button>
+        </div>
       </div>
+      {isCalendarOpen && <BookingsCalendar onClose={() => setIsCalendarOpen(false)} />}
 
       {/* Date Selector */}
 
@@ -737,6 +854,7 @@ export default function Bookings() {
             ) : (
               <>
                 <div className="space-y-5">
+                  <p className="text-sm text-gray-600">Booking date · {bookingDateLabel}</p>
                   {/* Court 1 */}
 
                   {courts.map((court) => {
@@ -759,6 +877,12 @@ export default function Bookings() {
                     );
                   })}
 
+                  {bookingSummary.flatMap((court) => court.slots.map((slot) => {
+                    const label = slotTiming(bookingDate, slot, now).label;
+                    return label && <p key={slot.id} className="text-xs font-semibold text-amber-800">
+                      {court.courtName} · {slot.startTime.slice(0, 5)}–{slot.endTime.slice(0, 5)} · {label}
+                    </p>;
+                  }))}
                   <div className="border-t pt-4">
                     <div className="flex justify-between mb-2">
                       <span className="text-sm text-gray-500">Total Slots</span>
@@ -778,10 +902,9 @@ export default function Bookings() {
                   </div>
 
                   <div className="border-t pt-4">
-                    <div className="flex justify-between items-center">
-                      <span className="font-medium">Total Amount</span>
-
-                      <span className="text-2xl font-bold text-amber-600">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="font-medium">Subtotal</span>
+                      <span className="whitespace-nowrap text-right text-xl font-bold tabular-nums text-amber-600 sm:text-2xl">
                         Rs. {totalAmount.toLocaleString()}
                       </span>
                     </div>
@@ -790,7 +913,6 @@ export default function Bookings() {
 
                 <button
                   onClick={() => {
-                    setIsBookingModalOpen(true)
                     handleBookingMultipleSlots()
                   }}
                   className="
@@ -820,6 +942,7 @@ export default function Bookings() {
           </div>
         </div>
       </div>
+      {receipt && <BookingReceiptViewer {...receipt} onClose={() => setReceipt(null)} />}
     </div>
   );
 }
