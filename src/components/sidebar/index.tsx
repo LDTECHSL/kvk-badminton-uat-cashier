@@ -6,6 +6,7 @@ import {
   CalendarClock,
   ClipboardList,
   CheckSquare,
+  Hourglass,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { getDayEndData } from '@/services/dayend-api';
@@ -87,6 +88,13 @@ export default function Sidebar({ isOpen, isMobile, onClose }: SidebarProps) {
       label: 'Booking Details',
       icon: ClipboardList,
       path: '/booking-details',
+      submenu: null,
+    },
+    {
+      id: 'awaiting-approval',
+      label: 'Awaiting Approval',
+      icon: Hourglass,
+      path: '/bookings/payment-slip-holds',
       submenu: null,
     },
     {

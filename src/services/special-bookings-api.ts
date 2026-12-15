@@ -79,7 +79,8 @@ export type CashierSlipReservation = {
   slipRevision?: string | null;
   smsSent: boolean;
   slotCount: number;
-  status: "awaiting_slip" | "ready" | "expired" | "approved";
+  rejectionReason?: string | null;
+  status: "awaiting_slip" | "ready" | "rejected" | "expired" | "approved";
 };
 
 export type CashierReceiptSummary = {
@@ -172,6 +173,9 @@ export async function uploadCashierSlip(reference: string, file: File) {
 }
 export async function downloadCashierSlip(reference: string) {
   return (await axios.get<Blob>(endpoint(`cashier-slips/${encodeURIComponent(reference)}/slip`), { ...auth(), responseType: "blob" })).data;
+}
+export async function rejectCashierSlip(reference: string, revision: string, reason: string) {
+  return (await axios.post<CashierSlipReservation>(endpoint(`cashier-slips/${encodeURIComponent(reference)}/reject/${encodeURIComponent(revision)}`), { reason }, auth())).data;
 }
 export async function approveCashierSlip(reference: string, revision: string) {
   return (await axios.post<CashierSlipReservation>(endpoint(`cashier-slips/${encodeURIComponent(reference)}/approve/${encodeURIComponent(revision)}`), null, auth())).data;
